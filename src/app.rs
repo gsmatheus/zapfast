@@ -819,8 +819,6 @@ pub struct App {
     unread_kept: HashSet<ChatId>,
     /// Whether the left panel lists the unread chats of every account.
     pub show_all_unread: bool,
-    /// Chats opened from that list, kept there until it closes.
-    all_unread_kept: HashSet<(AccountId, ChatId)>,
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
     /// Invalidates editor history when a composer closes and reopens before
@@ -1777,7 +1775,6 @@ impl App {
             label_filter: None,
             unread_kept: HashSet::new(),
             show_all_unread: false,
-            all_unread_kept: HashSet::new(),
             toasts: Vec::new(),
             actions: Vec::new(),
             composer_undo_epoch: 0,
@@ -3626,8 +3623,7 @@ impl App {
 
     /// Chats that look unread in every linked account, newest first, as the
     /// rail's own list draws them. Archived, locked and channels stay out, as
-    /// the Unread chip leaves them; one opened from the list stays until it
-    /// closes. Names and pictures are each account's own: the helpers that
+    /// the Unread chip leaves them, and a chat leaves once it is read. Names and pictures are each account's own: the helpers that
     /// write them read the account on screen, so it is stood in for each
     /// account while its rows are written, and nothing else runs meanwhile.
     pub fn all_unread_rows(&mut self) -> Vec<UnreadRow> {
@@ -3647,12 +3643,8 @@ impl App {
             let listed: Vec<Chat> = self
                 .chats
                 .iter()
-                .filter(|chat| !chat.archived && !chat.locked && !chat.is_channel())
                 .filter(|chat| {
-                    chat.looks_unread()
-                        || self
-                            .all_unread_kept
-                            .contains(&(account.clone(), chat.id.clone()))
+                    chat.looks_unread() && !chat.archived && !chat.locked && !chat.is_channel()
                 })
                 .cloned()
                 .collect();
@@ -9531,7 +9523,6 @@ impl App {
             }
             Action::ShowAllUnread(show) => {
                 self.show_all_unread = show;
-                self.all_unread_kept.clear();
                 if show {
                     // It takes the list column, as the starred messages do.
                     self.sidebar_visible = true;
@@ -9553,8 +9544,7 @@ impl App {
                 if self.account().id != account {
                     return;
                 }
-                // Kept listed once read, so the row stays under the pointer.
-                self.all_unread_kept.insert((account, chat.clone()));
+                // Read, it leaves the list: what is left still waits.
                 self.actions.push(Action::OpenChat(chat));
             }
             Action::ToggleStarred => {
@@ -15019,8 +15009,8 @@ mod tests {
         assert_eq!(app.active, 0, "the account on screen stays");
     }
 
-    /// A row opens its chat in its own account and stays listed once read;
-    /// leaving the list forgets it.
+    /// A row opens its chat in its own account, and the chat leaves the list
+    /// once it is read.
     #[test]
     fn an_unread_row_opens_its_chat_in_its_own_account() {
         let directory = tempfile::tempdir().unwrap();
@@ -15044,10 +15034,9 @@ mod tests {
             [Action::OpenChat(chat)] if chat == grace
         ));
         app.actions.clear();
+        assert_eq!(app.all_unread_rows().len(), 1);
         app.accounts[1].chats[0].unread = 0;
-        assert_eq!(app.all_unread_rows().len(), 1, "read, it stays listed");
-        app.apply(Action::ShowAllUnread(false), &ctx);
-        assert!(app.all_unread_rows().is_empty());
+        assert!(app.all_unread_rows().is_empty(), "read, it leaves the list");
     }
 
     /// An account removed before its row's click is applied opens nothing:
