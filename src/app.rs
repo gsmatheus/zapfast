@@ -454,6 +454,30 @@ fn composer_link(text: &str) -> Option<String> {
     crate::safety::first_link(text).filter(|url| crate::safety::preview_url(url).is_some())
 }
 
+/// One chat in the list of every account's unread chats, written in its
+/// own account's names.
+#[derive(Clone, Debug)]
+pub struct UnreadRow {
+    pub account: AccountId,
+    /// Our own id in that account, for its picture's placeholder.
+    pub account_me: String,
+    pub account_name: String,
+    pub account_picture: Option<PathBuf>,
+    pub chat: ChatId,
+    pub title: String,
+    pub picture: Option<PathBuf>,
+    /// The latest message as the chat list previews it, with its sender
+    /// first in a group.
+    pub preview: String,
+    pub last_activity: i64,
+    pub unread: u32,
+    pub marked_unread: bool,
+    pub muted: bool,
+    pub mention: bool,
+    /// Whether it is the chat open in the window.
+    pub open: bool,
+}
+
 pub struct App {
     pub dirs: AppDirs,
     pub settings: Settings,
@@ -793,6 +817,10 @@ pub struct App {
     pub label_filter: Option<String>,
     /// Chats opened from the Unread list, kept there until the filter changes.
     unread_kept: HashSet<ChatId>,
+    /// Whether the left panel lists the unread chats of every account.
+    pub show_all_unread: bool,
+    /// Chats opened from that list, kept there until it closes.
+    all_unread_kept: HashSet<(AccountId, ChatId)>,
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
     /// Invalidates editor history when a composer closes and reopens before
@@ -1748,6 +1776,8 @@ impl App {
             label_editing: None,
             label_filter: None,
             unread_kept: HashSet::new(),
+            show_all_unread: false,
+            all_unread_kept: HashSet::new(),
             toasts: Vec::new(),
             actions: Vec::new(),
             composer_undo_epoch: 0,
@@ -3580,6 +3610,93 @@ impl App {
             .sort_by_key(|contact| contact.display_name().unwrap_or(&contact.id).to_lowercase());
         contacts.truncate(15);
         contacts
+    }
+
+    /// Whether the rail offers every account's unread chats: only with a
+    /// second linked account, or while they are on screen.
+    pub fn offers_all_unread(&self) -> bool {
+        self.show_all_unread
+            || self
+                .accounts
+                .iter()
+                .filter(|account| account.is_linked())
+                .count()
+                > 1
+    }
+
+    /// Chats that look unread in every linked account, newest first, as the
+    /// rail's own list draws them. Archived, locked and channels stay out, as
+    /// the Unread chip leaves them; one opened from the list stays until it
+    /// closes. Names and pictures are each account's own: the helpers that
+    /// write them read the account on screen, so it is stood in for each
+    /// account while its rows are written, and nothing else runs meanwhile.
+    pub fn all_unread_rows(&mut self) -> Vec<UnreadRow> {
+        let active = self.active;
+        let locale = self.locale;
+        let mut rows = Vec::new();
+        for index in 0..self.accounts.len() {
+            if !self.accounts[index].is_linked() {
+                continue;
+            }
+            self.active = index;
+            let account = self.account().id.clone();
+            let me = self.me.clone().unwrap_or_default();
+            let account_name = self.account().display_label(locale);
+            let account_picture = (!me.is_empty()).then(|| self.avatar(&me)).flatten();
+            let now = crate::util::now();
+            let listed: Vec<Chat> = self
+                .chats
+                .iter()
+                .filter(|chat| !chat.archived && !chat.locked && !chat.is_channel())
+                .filter(|chat| {
+                    chat.looks_unread()
+                        || self
+                            .all_unread_kept
+                            .contains(&(account.clone(), chat.id.clone()))
+                })
+                .cloned()
+                .collect();
+            for chat in listed {
+                let preview = chat.last.as_ref().map(|last| {
+                    let text = crate::markup::plain(
+                        &self.resolve_mention_tokens(&last.full_in(locale)),
+                        &[],
+                    );
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if chat.is_group() && !last.from_me {
+                        let sender =
+                            self.display_name_or(&last.sender, last.sender_name.as_deref());
+                        format!("{}: {text}", self.short_name(&last.sender, &sender))
+                    } else {
+                        text
+                    }
+                });
+                rows.push(UnreadRow {
+                    account: account.clone(),
+                    account_me: me.clone(),
+                    account_name: account_name.clone(),
+                    account_picture: account_picture.clone(),
+                    title: self.chat_title(&chat),
+                    picture: self.avatar(&chat.id),
+                    preview: preview.unwrap_or_default(),
+                    last_activity: chat.last_activity,
+                    unread: chat.unread,
+                    marked_unread: chat.marked_unread,
+                    muted: chat.muted(now),
+                    mention: chat.unread > 0 && chat.unread_mention.is_some(),
+                    open: index == active && self.open_chat.as_deref() == Some(chat.id.as_str()),
+                    chat: chat.id,
+                });
+            }
+        }
+        self.active = active;
+        rows.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then_with(|| a.account.as_str().cmp(b.account.as_str()))
+                .then_with(|| a.chat.cmp(&b.chat))
+        });
+        rows
     }
 
     /// Archived chats with unread messages, for the Archived chip.
@@ -9412,10 +9529,39 @@ impl App {
                 self.show_archived = show;
                 self.unread_kept.clear();
             }
+            Action::ShowAllUnread(show) => {
+                self.show_all_unread = show;
+                self.all_unread_kept.clear();
+                if show {
+                    // It takes the list column, as the starred messages do.
+                    self.sidebar_visible = true;
+                    self.page = Page::Chats;
+                    self.show_starred = false;
+                    self.show_archived = false;
+                    if self.locked_folder {
+                        self.close_locked_folder();
+                    }
+                    self.search.clear();
+                    self.search_hits.clear();
+                }
+            }
+            Action::OpenUnreadIn { account, chat } => {
+                // A chat id means something only in its own account: an
+                // account removed meanwhile opens nothing, rather than a chat
+                // of the same id in the account on screen.
+                self.switch_account(&account);
+                if self.account().id != account {
+                    return;
+                }
+                // Kept listed once read, so the row stays under the pointer.
+                self.all_unread_kept.insert((account, chat.clone()));
+                self.actions.push(Action::OpenChat(chat));
+            }
             Action::ToggleStarred => {
                 // The rail, the list header's Back and Escape all land here. The
                 // sidebar has to be open for the list to be visible.
                 self.sidebar_visible = true;
+                self.show_all_unread = false;
                 self.show_starred = !self.show_starred;
                 if self.show_starred {
                     self.show_archived = false;
@@ -14828,6 +14974,97 @@ mod tests {
         app.accounts.push(second);
         app.active = 0;
         (app, commands)
+    }
+
+    /// A chat for the unread lists, `unread` messages waiting, last active
+    /// at `at`.
+    fn unread_chat(id: &str, name: &str, unread: u32, at: i64) -> Chat {
+        let mut chat = Chat::new(id.into(), name.into());
+        chat.unread = unread;
+        chat.last_activity = at;
+        chat
+    }
+
+    /// Every account's unread chats come newest first, each written in its
+    /// own account's names; read, archived, locked chats and channels stay
+    /// out, as the Unread chip leaves them.
+    #[test]
+    fn every_accounts_unread_chats_are_listed_newest_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = two_accounts(directory.path());
+        app.accounts[0].link = LinkStatus::Connected;
+        assert!(app.offers_all_unread());
+        let mut archived = unread_chat("15550000004@s.whatsapp.net", "Archived", 1, 50);
+        archived.archived = true;
+        let mut locked = unread_chat("15550000005@s.whatsapp.net", "Locked", 1, 60);
+        locked.locked = true;
+        app.accounts[0].chats = vec![
+            unread_chat("15550000001@s.whatsapp.net", "Ada", 2, 10),
+            unread_chat("15550000002@s.whatsapp.net", "Read", 0, 40),
+            archived,
+            locked,
+            unread_chat("120363000000000001@newsletter", "Channel", 3, 70),
+        ];
+        app.accounts[1].chats = vec![
+            unread_chat("15550000003@s.whatsapp.net", "Grace", 1, 30),
+            // The same id in another account is another chat.
+            unread_chat("15550000001@s.whatsapp.net", "Ada at work", 4, 20),
+        ];
+        let rows = app.all_unread_rows();
+        let listed: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.account.as_str(), row.title.as_str()))
+            .collect();
+        assert_eq!(listed, [("2", "Grace"), ("2", "Ada at work"), ("1", "Ada")]);
+        assert_eq!(app.active, 0, "the account on screen stays");
+    }
+
+    /// A row opens its chat in its own account and stays listed once read;
+    /// leaving the list forgets it.
+    #[test]
+    fn an_unread_row_opens_its_chat_in_its_own_account() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = two_accounts(directory.path());
+        app.accounts[0].link = LinkStatus::Connected;
+        let grace = "15550000003@s.whatsapp.net";
+        app.accounts[1].chats = vec![unread_chat(grace, "Grace", 1, 30)];
+        let ctx = egui::Context::default();
+        app.apply(Action::ShowAllUnread(true), &ctx);
+        assert!(app.show_all_unread);
+        app.apply(
+            Action::OpenUnreadIn {
+                account: AccountId::parse("2").unwrap(),
+                chat: grace.into(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.account().id.as_str(), "2");
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::OpenChat(chat)] if chat == grace
+        ));
+        app.actions.clear();
+        app.accounts[1].chats[0].unread = 0;
+        assert_eq!(app.all_unread_rows().len(), 1, "read, it stays listed");
+        app.apply(Action::ShowAllUnread(false), &ctx);
+        assert!(app.all_unread_rows().is_empty());
+    }
+
+    /// An account removed before its row's click is applied opens nothing:
+    /// the same chat id in the account on screen is another chat.
+    #[test]
+    fn an_unread_row_of_a_removed_account_opens_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = two_accounts(directory.path());
+        app.apply(
+            Action::OpenUnreadIn {
+                account: AccountId::parse("9").unwrap(),
+                chat: "15550000001@s.whatsapp.net".into(),
+            },
+            &egui::Context::default(),
+        );
+        assert_eq!(app.account().id.as_str(), "1");
+        assert!(app.actions.is_empty());
     }
 
     #[test]
