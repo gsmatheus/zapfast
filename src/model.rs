@@ -3688,6 +3688,12 @@ pub enum Action {
     RemoveGroupPicture(ChatId),
     /// Sets or resets (`None`) the folder for new downloads.
     SetDownloadFolder(Option<PathBuf>),
+    /// Tries this fork's R2 bucket with the form's fields.
+    R2Test,
+    /// Saves the R2 form and hands it to every account.
+    R2Save,
+    /// Sends every account's downloaded attachments to the bucket.
+    R2Backfill,
     /// Keeps archived chats archived when a new message comes, or not.
     SetKeepChatsArchived(bool),
     /// Saves the proxy setting and reconnects. Empty follows the environment.

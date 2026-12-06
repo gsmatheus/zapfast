@@ -836,6 +836,10 @@ pub struct App {
     /// Unread chip keeps them: reading one must not pull its row out from
     /// under the pointer or lose Alt+Up/Down's place.
     all_unread_kept: HashSet<(AccountId, ChatId)>,
+    /// This fork's R2 form in Settings.
+    pub r2_form: crate::r2::Form,
+    /// Each account's backfill to R2: done, total, failed, running.
+    pub r2_progress: HashMap<AccountId, (usize, usize, usize, bool)>,
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
     /// Invalidates editor history when a composer closes and reopens before
@@ -1553,6 +1557,9 @@ impl App {
             account.backend.send(Command::SetKeepChatsArchived(
                 app.settings.keep_chats_archived,
             ));
+            account
+                .backend
+                .send(Command::SetR2(app.settings.r2.clone()));
         }
         let login_waker = waker.clone();
         app.login_item.read(move || login_waker.wake());
@@ -1812,6 +1819,8 @@ impl App {
             all_unread: Vec::new(),
             all_unread_stale: true,
             all_unread_kept: HashSet::new(),
+            r2_form: Default::default(),
+            r2_progress: HashMap::new(),
             toasts: Vec::new(),
             actions: Vec::new(),
             composer_undo_epoch: 0,
@@ -2217,6 +2226,9 @@ impl App {
         account.backend.send(Command::SetDownloadFolder(
             self.settings.download_folder.clone(),
         ));
+        account
+            .backend
+            .send(Command::SetR2(self.settings.r2.clone()));
         account
             .backend
             .send(Command::SetPreferredDevices(self.settings.devices.clone()));
@@ -4123,6 +4135,15 @@ impl App {
 
     fn apply_backend_event(&mut self, event: Event, live: bool) {
         match event {
+            Event::R2Backfill {
+                done,
+                total,
+                failed,
+                running,
+            } => {
+                let id = self.account().id.clone();
+                self.r2_progress.insert(id, (done, total, failed, running));
+            }
             Event::StorageStats {
                 stats,
                 token,
@@ -10831,6 +10852,21 @@ impl App {
                 self.backend
                     .send(Command::SetDisappearingTimer { chat, seconds });
             }
+            Action::R2Test => {
+                let ctx = ctx.clone();
+                self.r2_form.test(move || ctx.request_repaint());
+            }
+            Action::R2Save => {
+                self.settings.r2 = self.r2_form.draft.clone();
+                self.mark_settings_dirty();
+                let ctx = ctx.clone();
+                self.r2_form.save_secret(move || ctx.request_repaint());
+            }
+            Action::R2Backfill => {
+                for account in &self.accounts {
+                    account.backend.send(Command::R2Backfill);
+                }
+            }
             Action::SetDownloadFolder(folder) => {
                 self.settings.download_folder = folder.clone();
                 self.mark_settings_dirty();
@@ -12478,6 +12514,17 @@ impl App {
             }
         }
         self.refresh_all_unread();
+        if self
+            .r2_form
+            .apply_pending
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            for account in &self.accounts {
+                account
+                    .backend
+                    .send(Command::SetR2(self.settings.r2.clone()));
+            }
+        }
         crate::ui::show(self, ui);
         self.apply_actions(ctx);
         // After the view and its actions, so a change this frame starts the

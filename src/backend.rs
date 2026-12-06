@@ -1120,6 +1120,21 @@ pub enum Command {
         id: String,
         error: Option<String>,
     },
+    /// This fork's Cloudflare R2 settings, for every account.
+    SetR2(crate::r2::R2Settings),
+    /// Internal: the bucket, its secret read from the keyring, and the local cache's limit.
+    R2Ready {
+        bucket: Option<crate::r2::Bucket>,
+        limit: Option<u64>,
+    },
+    /// Internal: an attachment reached the bucket, so the local cache may shrink.
+    R2Uploaded,
+    /// Internal: cached files the bucket holds, removed to keep the cache under its limit.
+    R2Evicted(Vec<(ChatId, String, Option<usize>, std::path::PathBuf)>),
+    /// Sends every attachment already downloaded to the bucket.
+    R2Backfill,
+    /// Internal: the backfill ended.
+    R2BackfillDone,
     /// Internal attachment-download result.
     Downloaded {
         card: Option<usize>,
@@ -1591,6 +1606,13 @@ pub enum Event {
         chat: ChatId,
         message: String,
         result: Result<PathBuf, String>,
+    },
+    /// How far sending the downloaded attachments to this fork's R2 bucket has got.
+    R2Backfill {
+        done: usize,
+        total: usize,
+        failed: usize,
+        running: bool,
     },
     /// How far an attachment download has got, for its ring.
     DownloadProgress {

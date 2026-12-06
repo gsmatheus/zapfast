@@ -63,6 +63,7 @@ mod new_group;
 mod poll_history;
 mod polls;
 mod prefetch;
+mod r2_media;
 mod star_recovery;
 mod statuses;
 mod sticker_pace;
@@ -1333,6 +1334,7 @@ pub async fn run(
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
         preferred_devices,
+        r2: Default::default(),
         wa_sender,
         me_pn: None,
         me_lid: None,
@@ -1534,6 +1536,7 @@ pub async fn run(
                 worker.retry_avatars();
                 worker.pump_group_info();
                 worker.pump_favorite_stickers();
+                worker.r2_tick();
                 worker.resume_sticker_fetches();
                 worker.pump_read_sync();
                 worker.pump_favorite_chats();
@@ -2082,6 +2085,8 @@ struct Worker {
     call_devices: crate::calls::DeviceList,
     /// The microphone, speaker and camera picked in Settings, which every call starts on.
     preferred_devices: crate::settings::DevicePreferences,
+    /// This fork's Cloudflare R2 copy of attachments.
+    r2: r2_media::R2State,
 }
 
 /// A queued forward: where it goes, the protobuf, and its disappearing timer.
@@ -10103,6 +10108,12 @@ impl Worker {
                 id,
                 result,
             } => self.downloaded(chat, id, card, result),
+            Command::SetR2(settings) => self.set_r2(settings),
+            Command::R2Ready { bucket, limit } => self.r2_ready(bucket, limit),
+            Command::R2Uploaded => self.r2_uploaded(),
+            Command::R2Evicted(evicted) => self.r2_evicted(evicted),
+            Command::R2Backfill => self.r2_backfill(),
+            Command::R2BackfillDone => self.r2_backfill_done(),
             Command::DownloadMotion { chat, message } => self.download_motion(chat, message),
             Command::MotionDownloaded { chat, id, result } => {
                 let result = result
@@ -11481,15 +11492,13 @@ impl Worker {
             }
             return;
         }
-        let Some(client) = self.client.clone() else {
-            self.downloaded(
-                chat,
-                id,
-                card,
-                Err(crate::i18n::gettext(self.locale, "Not connected to WhatsApp").into_owned()),
-            );
+        let client = self.client.clone();
+        let offline = crate::i18n::gettext(self.locale, "Not connected to WhatsApp").into_owned();
+        // Without a link, only this fork's R2 bucket can still bring the file.
+        if client.is_none() && self.r2.bucket.is_none() {
+            self.downloaded(chat, id, card, Err(offline));
             return;
-        };
+        }
         let raw = self.archive.raw(&chat, &id).ok().flatten();
         let Some(message) = raw.and_then(|raw| wa::Message::decode_from_slice(&raw).ok()) else {
             self.downloaded(
@@ -11585,6 +11594,8 @@ impl Worker {
             ATTACHMENT_DOWNLOAD_LIMIT
         };
         let deadline = attachment_deadline(downloadable.file_length());
+        let bucket = self.r2.bucket.clone();
+        let r2_media = crate::r2::Media::of(&*downloadable);
         // Keep metadata needed for one media re-upload request and retry.
         let media_key = base
             .image_message
@@ -11691,6 +11702,39 @@ impl Worker {
             let keep_others = named.is_some();
             let path = named
                 .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
+            // This fork's bucket first: it has the file even after WhatsApp let it expire.
+            let from_bucket = match (bucket.clone(), r2_media) {
+                (Some(bucket), Some(media)) => {
+                    let fetched = with_attachment_deadline(
+                        deadline,
+                        r2_media::fetch(bucket, media, &path, limit, keep_others, &cache_path),
+                    )
+                    .await;
+                    fetched.unwrap_or_else(|error| {
+                        log::warn!("could not fetch an attachment from R2: {error}");
+                        None
+                    })
+                }
+                _ => None,
+            };
+            if let Some(path) = from_bucket {
+                let _ = commands.send(Command::Downloaded {
+                    card,
+                    chat,
+                    id,
+                    result: Ok(path),
+                });
+                return;
+            }
+            let Some(client) = client else {
+                let _ = commands.send(Command::Downloaded {
+                    card,
+                    chat,
+                    id,
+                    result: Err(offline),
+                });
+                return;
+            };
             let result = with_attachment_deadline(deadline, async {
                 match fetch_attachment(
                     &client,
@@ -11759,6 +11803,15 @@ impl Worker {
                 }
             })
             .await;
+            if let (Ok(path), Some(bucket), Some(media)) = (&result, bucket, r2_media) {
+                Self::r2_upload_after_download(
+                    bucket,
+                    media,
+                    path.clone(),
+                    cache.clone(),
+                    commands.clone(),
+                );
+            }
             let _ = commands.send(Command::Downloaded {
                 card,
                 chat,
@@ -22625,6 +22678,7 @@ mod receipt_tests {
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
             preferred_devices: crate::settings::DevicePreferences::default(),
+            r2: Default::default(),
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,
