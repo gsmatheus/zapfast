@@ -951,6 +951,19 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
 
+    // This fork only, so its words are not in the translation catalogs.
+    let mut cloud = Section::new("Armazenamento na nuvem (R2)".into());
+    cloud.block(
+        vec![
+            "Cloudflare R2".into(),
+            "R2".into(),
+            "Bucket".into(),
+            "Backup".into(),
+            "Nuvem".into(),
+        ],
+        r2_form,
+    );
+
     let mut about_section = Section::new(translated(locale, "About"));
     about_section.block(
         vec![
@@ -970,8 +983,163 @@ fn sections(app: &App) -> Vec<Section> {
         system,
         account_section,
         files,
+        cloud,
         about_section,
     ]
+}
+
+/// This fork's Cloudflare R2 form: the bucket, its keys, how much stays on this computer, a test,
+/// and sending what is already downloaded. Nothing applies until Save.
+fn r2_form(ui: &mut egui::Ui, app: &mut App) {
+    use crate::r2::Status;
+    let palette = app.palette;
+    if !app.r2_form.opened {
+        app.r2_form.opened = true;
+        app.r2_form.draft = app.settings.r2.clone();
+    }
+    let status = app.r2_form.status();
+    let busy = status == Status::Busy;
+    ui.add_space(4.0);
+    theme::paragraph(
+        ui,
+        "Guarda os anexos baixados no seu bucket Cloudflare R2, cifrados com a chave da própria \
+         mensagem: o R2 nunca vê o conteúdo. Ao abrir um anexo, o ZapFast busca primeiro no bucket. \
+         As chaves ficam no arquivo de mensagens deste computador.",
+        theme::regular(12.5),
+        palette.secondary,
+    );
+    ui.add_space(6.0);
+    let width = 360.0_f32.min(ui.available_width());
+    let form = &mut app.r2_form;
+    ui.horizontal(|ui| {
+        widgets::switch(ui, &mut form.draft.enabled);
+        theme::text(ui, "Usar o R2", theme::regular(13.0), palette.text);
+    });
+    let fields: [(&mut String, &str, &str); 3] = [
+        (
+            &mut form.draft.account_id,
+            "Account ID da Cloudflare",
+            "r2-account",
+        ),
+        (&mut form.draft.bucket, "Nome do bucket", "r2-bucket"),
+        (&mut form.draft.access_key_id, "Access Key ID", "r2-key-id"),
+    ];
+    for (text, hint, id) in fields {
+        ui.add_enabled(
+            !busy,
+            egui::TextEdit::singleline(text)
+                .id(egui::Id::unique(id))
+                .hint_text(hint)
+                .font(theme::regular(13.0))
+                .desired_width(width),
+        );
+    }
+    let secret_hint = if app.settings.r2.is_complete() {
+        "Secret Access Key (vazio mantém a salva)"
+    } else {
+        "Secret Access Key"
+    };
+    ui.add_enabled(
+        !busy,
+        egui::TextEdit::singleline(&mut *form.secret)
+            .id(egui::Id::unique("r2-secret"))
+            .password(true)
+            .hint_text(secret_hint)
+            .font(theme::regular(13.0))
+            .desired_width(width),
+    );
+    ui.horizontal(|ui| {
+        theme::text(
+            ui,
+            "Manter neste computador até",
+            theme::regular(13.0),
+            palette.text,
+        );
+        ui.add_enabled(
+            !busy,
+            egui::DragValue::new(&mut form.draft.local_cache_gb)
+                .range(0..=10_000)
+                .suffix(" GB"),
+        );
+    });
+    theme::paragraph(
+        ui,
+        "Acima disso, os anexos abertos há mais tempo saem do disco depois de confirmados no \
+         bucket, e voltam do R2 quando você abre de novo. 0 mantém tudo no disco.",
+        theme::regular(12.0),
+        palette.dim,
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled_ui(!busy, |ui| {
+                theme::pill_button(ui, &palette, "Testar conexão", false)
+            })
+            .inner
+            .clicked()
+        {
+            app.actions.push(Action::R2Test);
+        }
+        if ui
+            .add_enabled_ui(!busy, |ui| theme::pill_button(ui, &palette, "Salvar", true))
+            .inner
+            .clicked()
+        {
+            app.actions.push(Action::R2Save);
+        }
+        if busy {
+            theme::spinner(ui, 16.0, palette.accent);
+        }
+    });
+    match &status {
+        Status::Tested => {
+            theme::paragraph(
+                ui,
+                "Conexão funcionando: gravou, leu e apagou um arquivo de teste.",
+                theme::regular(12.5),
+                palette.accent,
+            );
+        }
+        Status::Saved => {
+            theme::text(ui, "Salvo.", theme::regular(12.5), palette.accent);
+        }
+        Status::Failed(error) => {
+            theme::paragraph(ui, error.as_str(), theme::regular(12.5), palette.danger);
+        }
+        Status::Idle | Status::Busy => {}
+    }
+    if app.settings.r2.enabled && app.settings.r2.is_complete() {
+        ui.add_space(8.0);
+        let (mut done, mut total, mut failed, mut running) = (0, 0, 0, false);
+        for (step, of, lost, on) in app.r2_progress.values() {
+            done += step;
+            total += of;
+            failed += lost;
+            running |= on;
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled_ui(!running, |ui| {
+                    theme::pill_button(ui, &palette, "Enviar anexos já baixados", false)
+                })
+                .inner
+                .clicked()
+            {
+                app.actions.push(Action::R2Backfill);
+            }
+            if running {
+                theme::spinner(ui, 16.0, palette.accent);
+            }
+        });
+        if total > 0 || running {
+            let mut line = format!("{done} de {total} anexos conferidos");
+            if failed > 0 {
+                line.push_str(&format!(", {failed} com erro (veja o log)"));
+            }
+            theme::text(ui, &line, theme::regular(12.5), palette.secondary);
+        }
+    }
+    ui.add_space(10.0);
 }
 
 /// The app lock: a password, how long ZapFast may go unused, and the form

@@ -120,6 +120,13 @@ pub fn forget_archive_key(identity: &str) -> Result<()> {
     }
 }
 
+/// A keyring entry of ZapFast's own beside the archive keys, such as a cloud bucket's secret.
+pub fn app_secret_entry(name: &str) -> Result<keyring_core::Entry> {
+    platform_store()?
+        .build("rocks.zapfast.ZapFast", name, None)
+        .map_err(keyring_error)
+}
+
 /// The keyring identity of the archive at `path`, while its folder exists.
 pub fn archive_key_identity(path: &Path) -> Result<String> {
     identity_for(path.parent().context("Archive has no parent directory")?)
