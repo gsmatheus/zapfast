@@ -10095,6 +10095,9 @@ impl Worker {
                 self.emit_message(&chat, &id);
                 self.emit_chat(&chat);
                 self.advance_serial_forward(&id);
+                if error.is_none() {
+                    self.r2_upload_sent(&chat, &id);
+                }
                 if let Some(error) = error {
                     self.emit(Event::Error(
                         crate::i18n::gettext(self.locale, "Message not sent: {error}")

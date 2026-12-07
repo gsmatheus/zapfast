@@ -133,6 +133,43 @@ impl Worker {
         });
     }
 
+    /// Copies an attachment WhatsApp just accepted from us to the bucket. The file kept here is
+    /// the very bytes that were sent, so it encrypts back to what WhatsApp holds; another account
+    /// of ours receiving it then finds it in the bucket.
+    pub(super) fn r2_upload_sent(&mut self, chat: &str, id: &str) {
+        let Some(bucket) = self.r2.bucket.clone() else {
+            return;
+        };
+        let Ok(Some(row)) = self.archive.message(chat, id) else {
+            return;
+        };
+        let Some(path) = row
+            .content
+            .media()
+            .and_then(|media| media.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            return;
+        };
+        let Some(media) = self
+            .archive
+            .raw(chat, id)
+            .ok()
+            .flatten()
+            .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+            .and_then(|message| media_of(message.get_base_message(), None))
+        else {
+            return;
+        };
+        Self::r2_upload_after_download(
+            bucket,
+            media,
+            path,
+            self.dirs.media_cache_dir(),
+            self.commands.clone(),
+        );
+    }
+
     pub(super) fn r2_uploaded(&mut self) {
         self.r2.sweep_due = true;
         self.r2_tick();
